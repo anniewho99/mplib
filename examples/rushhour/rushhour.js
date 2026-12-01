@@ -22,6 +22,7 @@ import {
 } from "/mplib/src/mplib.js";
 
 import { resolveMoves, netVotes } from "./rh_rules.js";
+import { classifyRound, decideProbe, STRATA } from "./rh_probes.js";
 // Same Firebase build mplib.js loads (keep the version in sync with mplib.js),
 // used only to read the server clock offset. getDatabase() returns the app
 // mplib.js already initialized.
@@ -34,14 +35,53 @@ const VOTING_DURATION = 5;
 const MAX_ROUNDS_PER_LEVEL = 100;
 const NUM_LEVELS = 4;
 
+// ── Project 3 conditions ─────────────────────────────────────────────────────
+// Every team has two players. Two pools, chosen by the Prolific link:
+//   ?pool=ai  one participant + the AI   (no matching needed)
+//   ?pool=hh  two participants
+// Within a pool, the condition is assigned ONCE PER SESSION with
+// firebasepsych's blockRandomization (balanced on completed + started
+// sessions), so both players in a pair always get the same condition.
+//   frame 'true'  everyone is labeled as what they are
+//   frame 'swap'  ai pool: the AI is shown as a person
+//                 hh pool: each participant sees the other as a robot
+// To add the follower AI, add its rows to CONDITIONS.ai.
+const CONDITIONS = {
+  ai: [
+    { aiType: 'initiator', frame: 'true' },
+    { aiType: 'initiator', frame: 'swap' },
+    // { aiType: 'follower', frame: 'true' },
+    // { aiType: 'follower', frame: 'swap' },
+  ],
+  hh: [
+    { aiType: 'none', frame: 'true' },
+    { aiType: 'none', frame: 'swap' },
+  ],
+};
+const RANDOMIZATION_NAME = 'P3_CONDITION';
+const MAX_SESSION_MINUTES = 45;   // a session slot is released if it doesn't finish in this time
+
+const URL_PARAMS = new URLSearchParams(window.location.search);
+const POOL       = URL_PARAMS.get('pool') === 'hh' ? 'hh' : 'ai';
+// TEST LINK: ?frame=true|swap (&ai=initiator|follower) forces a condition,
+// skips randomization and writes to the "tests" study, like the fractions
+// study. ?notProlific=1 also writes to "tests" but still randomizes there.
+const FRAME_OVERRIDE = ['true', 'swap'].includes(URL_PARAMS.get('frame')) ? URL_PARAMS.get('frame') : null;
+const AI_OVERRIDE    = ['initiator', 'follower'].includes(URL_PARAMS.get('ai')) ? URL_PARAMS.get('ai') : null;
+const IS_TEST_RUN    = !!FRAME_OVERRIDE || !!URL_PARAMS.get('notProlific');
+
 // ── AI configuration ──────────────────────────────────────────────────────────
-const AI_MODE        = 'bayesian_dynamic_fz'; // 'initiator' | 'follower' | 'bayesian_static' | 'bayesian_dynamic_fz' | null
+// Set from the session's condition once it is assigned (see condition listener).
+let AI_MODE          = POOL === 'ai' ? (AI_OVERRIDE || 'initiator') : null;
 const AI_PLAYER_ID   = '_ai_player';
-const AI_PLAYER_NAME = 'Robot Player';
-const AI_COLOR       = 2;           // purple (index 2)
+const AI_PLAYER_NAME = 'Robot Player';   // the AI's real name, used when labeled as a robot
+const ROBOT_LABEL    = 'Robot Player';   // what anyone shown as a robot is called
+const AI_COLOR       = 2;           // purple (index 2) = shown as robot
+const HUMAN_COLOR    = 1;           // green  (index 1) = shown as a person
 // ─────────────────────────────────────────────────────────────────────────────
 
-const NUM_PLAYERS = AI_MODE ? 2 : 3;
+// Number of real participants a session waits for.
+const NUM_PLAYERS = POOL === 'ai' ? 1 : 2;
 
 const IS_BAYESIAN_MODE = (AI_MODE === 'bayesian_static' || AI_MODE === 'bayesian_dynamic_fz');
 
@@ -115,6 +155,10 @@ const PHASE_TICK_MS   = 500;
 // reach it. Votes that still arrive after resolution are not counted;
 // blocks/{event}.counted records exactly which votes were used.
 const VOTE_GRACE_MS   = 300;
+// Team intro screen shown before level 1 (both players see it at once).
+const INTRO_MS        = 10000;
+// Probes: how long the game waits for answers before resuming anyway.
+const PROBE_TIMEOUT_MS = 25000;
 
 const PLAYER_COLORS = ['p1', 'p2', 'p3'];
 const PLAYER_LABELS = ['Player 1', 'Player 2', 'Player 3'];
@@ -167,10 +211,13 @@ const LEVELS = [
   },
 ];
 
-const studyId = typeof GameName !== 'undefined' ? GameName : 'init_30915';
+// Each pool gets its own studyId so mplib never matches across pools
+// (they also differ in how many participants to wait for).
+const studyId = (IS_TEST_RUN ? 'tests' : (typeof GameName !== 'undefined' ? GameName : 'init_30915')) + '_p3_' + POOL;
 const sessionConfig = {
-  minPlayersNeeded:              typeof MinPlayers !== 'undefined' ? MinPlayers : NUM_PLAYERS,
-  maxPlayersNeeded:              typeof MaxPlayers !== 'undefined' ? MaxPlayers : NUM_PLAYERS,
+  // Set by the pool, not mpconfig.js, so a global MinPlayers can't override it.
+  minPlayersNeeded:              NUM_PLAYERS,
+  maxPlayersNeeded:              NUM_PLAYERS,
   maxParallelSessions:           typeof MaxSessions !== 'undefined' ? MaxSessions : 0,
   allowReplacements:             typeof PlayerReplacement !== 'undefined' ? PlayerReplacement : false,
   exitDelayWaitingRoom:          5,      // 5 second countdown once all players joined
@@ -219,12 +266,18 @@ const instructionSteps = [
     demo: 'board-interactive',
   },
   {
-    text: `You'll be playing with one other real person and one robot player.\n\nThe human player will appear as green 🟢, the robot player as purple 🟣. You will see their choices the second they click on any of the buttons — coordination is key!`,
+    // Neutral on purpose: who the teammate is gets shown after matching
+    // (team intro screen), so nothing here gives the condition away.
+    text: `You'll be playing with one teammate.\n\nYou will see your teammate's choices the second they click on any of the buttons — coordination is key!\n\nRight before the game starts, you'll see who your teammate is.`,
     demo: 'teammates',
   },
   {
-    text: `Key mechanic: if multiple players vote for the same block in the same direction, it moves that many cells in one round.\n\nThe green player has already voted to move the red block right ➡. Click the same arrow to move it 2 cells at once!`,
+    text: `Key mechanic: if multiple players vote for the same block in the same direction, it moves that many cells in one round.\n\nYour teammate has already voted to move the red block right ➡. Click the same arrow to move it 2 cells at once!`,
     demo: 'multivote',
+  },
+  {
+    text: `Every so often the game will pause and ask you two quick questions about your teammate. Just move the sliders and continue.\n\nAlso, at any time during the game, you can tell us how you feel about your teammate's play:\n\n   ↑  (up arrow key)    I like what my teammate is doing\n   ↓  (down arrow key)  I don't like what my teammate is doing\n\nYou can also click the 👍 / 👎 buttons next to the board. Your teammate will not see these.`,
+    demo: 'feedback',
   },
   {
     text: `That's it! You'll play 4 levels together. Your team need to finish a level within 100 rounds. \n\nYour player name is: ${playerName}\n\nPress Join Game when you're ready! Please do not refresh the page after joining the game.`,
@@ -286,7 +339,8 @@ function addDemoBlock(grid, type, dir, col, row, size, extraHtml) {
   return el;
 }
 
-function renderDemoInstructions(stepIdx) {
+function renderDemoInstructions(demoKey) {
+  if (_demoKeyHandler) { document.removeEventListener('keydown', _demoKeyHandler); _demoKeyHandler = null; }
   clearInterval(demoPracticeTimer);
   demoPracticeTimer = null;
   demoVoted = false;
@@ -294,7 +348,7 @@ function renderDemoInstructions(stepIdx) {
   const demo = document.getElementById('instructionDemo');
   demo.innerHTML = '';
 
-  if (stepIdx === 0) {
+  if (demoKey === 'board') {
     // Static board
     const gridWrap = document.createElement('div');
     gridWrap.style.position = 'relative';
@@ -307,7 +361,7 @@ function renderDemoInstructions(stepIdx) {
     demo.appendChild(gridWrap);
   }
 
-  else if (stepIdx === 1) {
+  else if (demoKey === 'board-interactive') {
     // Yellow badge + interactive board + timer
     const wrapper = document.createElement('div');
     wrapper.style.cssText = 'display:flex;flex-direction:column;gap:12px;';
@@ -426,11 +480,11 @@ function renderDemoInstructions(stepIdx) {
     demoPracticeTimer = setInterval(tickDemo, 1000);
   }
 
-  else if (stepIdx === 2) {
-    // Three player colors
+  else if (demoKey === 'teammates') {
+    // You + a neutral grey teammate (real color depends on the condition)
     const wrap = document.createElement('div');
     wrap.style.cssText = 'display:flex;gap:12px;flex-wrap:wrap;';
-    [['#f4c400','You (yellow)'], ['#44cc44','Green player'], ['#9b59ff','Robot player']].forEach(function(pair) {
+    [['#f4c400','You (yellow)'], ['#bbbbbb','Your teammate']].forEach(function(pair) {
       const item = document.createElement('div');
       item.style.cssText = 'display:flex;align-items:center;gap:10px;padding:12px 16px;background:#1a1a1a;border-radius:8px;border:1px solid #2a2a2a;';
       item.innerHTML = '<div style="width:22px;height:22px;border-radius:50%;background:' + pair[0] + ';box-shadow:0 0 8px ' + pair[0] + ';flex-shrink:0;"></div><div style="font-family:\'Space Mono\',monospace;font-size:12px;color:' + pair[0] + ';">' + pair[1] + '</div>';
@@ -439,7 +493,7 @@ function renderDemoInstructions(stepIdx) {
     demo.appendChild(wrap);
   }
 
-  else if (stepIdx === 3) {
+  else if (demoKey === 'multivote') {
     // Multi-vote demo
     const gridWrap = document.createElement('div');
     gridWrap.style.cssText = 'position:relative;';
@@ -447,9 +501,9 @@ function renderDemoInstructions(stepIdx) {
     const target = addDemoBlock(grid, 'target', 'h', 2, 2, 2,
       '<div style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:9px;font-family:\'Space Mono\',monospace;opacity:.6;">TARGET</div>');
 
-    const greenDot = document.createElement('span');
-    greenDot.style.cssText = 'position:absolute;right:6px;top:calc(50% - 6px);width:13px;height:13px;border-radius:50%;background:#44cc44;box-shadow:0 0 5px #44cc44;z-index:15;';
-    target.appendChild(greenDot);
+    const mateDot = document.createElement('span');
+    mateDot.style.cssText = 'position:absolute;right:6px;top:calc(50% - 6px);width:13px;height:13px;border-radius:50%;background:#bbbbbb;box-shadow:0 0 5px #bbbbbb;z-index:15;';
+    target.appendChild(mateDot);
 
     const btnStyle = 'position:absolute;background:rgba(0,0,0,.6);border:2px solid rgba(255,255,255,.5);color:white;border-radius:5px;cursor:pointer;font-size:18px;padding:2px 8px;line-height:1;z-index:20;font-weight:bold;';
     const fwdBtn = document.createElement('button');
@@ -482,12 +536,35 @@ function renderDemoInstructions(stepIdx) {
     demo.appendChild(gridWrap);
     demo.appendChild(resultEl);
   }
+
+  else if (demoKey === 'feedback') {
+    // Try the like / dislike keys
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'display:flex;flex-direction:column;gap:10px;';
+    wrap.innerHTML = `
+      <div style="display:flex;gap:10px;">
+        <button class="rh-btn" id="demoLike">👍 Like (↑)</button>
+        <button class="rh-btn" id="demoDislike">👎 Dislike (↓)</button>
+      </div>
+      <div id="demoFeedbackMsg" style="font-family:'Space Mono',monospace;font-size:12px;color:#888;">Try it: press ↑ or ↓, or click a button.</div>`;
+    demo.appendChild(wrap);
+    const msg = wrap.querySelector('#demoFeedbackMsg');
+    const show = (v) => { msg.textContent = v > 0 ? '👍 Got it: you like your teammate\'s play' : '👎 Got it: you don\'t like your teammate\'s play'; msg.style.color = v > 0 ? '#2a9d8f' : '#e63946'; };
+    wrap.querySelector('#demoLike').onclick = () => show(1);
+    wrap.querySelector('#demoDislike').onclick = () => show(-1);
+    _demoKeyHandler = (e) => {
+      if (e.key === 'ArrowUp')   { e.preventDefault(); show(1); }
+      if (e.key === 'ArrowDown') { e.preventDefault(); show(-1); }
+    };
+    document.addEventListener('keydown', _demoKeyHandler);
+  }
 }
+
+let _demoKeyHandler = null;
 
 
 let currentStep = 0;
-const params = new URLSearchParams(window.location.search);
-if (params.has('skipinstruction')) currentStep = instructionSteps.length - 1;
+if (URL_PARAMS.has('skipinstruction')) currentStep = instructionSteps.length - 1;
 
 function renderInstructionStep() {
   const step = instructionSteps[currentStep];
@@ -495,7 +572,7 @@ function renderInstructionStep() {
   const nextBtn = document.getElementById('nextInstruction');
   nextBtn.style.display = currentStep < instructionSteps.length - 1 ? 'inline-block' : 'none';
   document.getElementById('name-entry').style.display = step.showNameEntry ? 'block' : 'none';
-  renderDemoInstructions(currentStep);
+  renderDemoInstructions(step.demo);
 }
 
 document.getElementById('nextInstruction').onclick = () => {
@@ -514,6 +591,7 @@ document.getElementById('consentProceed').onclick = () => {
 
 document.getElementById('joinBtn').onclick = (e) => {
   e.preventDefault();
+  if (_demoKeyHandler) { document.removeEventListener('keydown', _demoKeyHandler); _demoKeyHandler = null; }
   document.getElementById('instructionsScreen').style.display = 'none';
   document.getElementById('waitingRoomScreen').style.display = 'block';
   joinSession();
@@ -532,7 +610,9 @@ const funList = {
   removePlayerStateFunction: removePlayerState,
 };
 
-const listenerPaths = ['players', 'blocks', 'phase', 'level', 'votes', 'moves'];
+// 'reactions' (like/dislike keys) is deliberately NOT listened to, so a
+// player's reactions are never shown to their teammate.
+const listenerPaths = ['players', 'blocks', 'phase', 'level', 'votes', 'moves', 'condition', 'probeAnswers'];
 
 // ── Shared clock ──────────────────────────────────────────────────────────
 // Every client counts down to the same endTime, measured on Firebase's
@@ -556,11 +636,14 @@ let _waitingRoomTimeoutId = null;
 let _waitingRoomDeadline = null;
 const WAITING_ROOM_TIMEOUT_MS = 5 * 60 * 1000;
 
+// Waiting room shows no player counts: "1 / 2" or "2 / 2" would reveal how
+// many real people are on the team, which gives the framing away.
+const WAITING_MSG = `<div>Looking for your teammate…</div>
+  <div style="color:#555;font-size:12px;margin-top:8px;">This can take a few minutes. Please keep this tab open.</div>`;
+
 function joinedWaitingRoom() {
   _waitingRoomDeadline = Date.now() + WAITING_ROOM_TIMEOUT_MS;
-  document.getElementById('messageWaitingRoom').innerHTML =
-    `<div>1 / ${NUM_PLAYERS} players connected.</div>
-     <div style="color:#555;font-size:12px;margin-top:8px;">Session will close if not enough players join within 5:00.</div>`;
+  document.getElementById('messageWaitingRoom').innerHTML = WAITING_MSG;
   _startWaitingRoomCountdown();
 }
 
@@ -575,43 +658,53 @@ function _startWaitingRoomCountdown() {
       const msg = document.createElement('div');
       msg.style.cssText = 'max-width:500px;margin:80px auto;text-align:center;color:#f0f0f0;font-family:"Space Mono",monospace;';
       msg.innerHTML = `<h2 style="color:#e63946;margin-bottom:16px;">Session Timed Out</h2>
-        <p style="color:#aaa;">Not enough players joined within 5 minutes.<br>
+        <p style="color:#aaa;">We couldn't find a teammate within 5 minutes.<br>
         Please return to Prolific and try again later.</p>`;
       document.body.appendChild(msg);
       leaveSession();
       return;
-    }
-    const [countdown] = getWaitRoomInfo();
-    if (!countdown) {
-      const n = getNumberCurrentPlayers();
-      const mins = Math.floor(secsLeft / 60);
-      const secs = secsLeft % 60;
-      const timeStr = mins + ':' + secs.toString().padStart(2, '0');
-      document.getElementById('messageWaitingRoom').innerHTML =
-        `<div>${n} / ${NUM_PLAYERS} players connected. Waiting for ${NUM_PLAYERS - n} more…</div>
-         <div style="color:#555;font-size:12px;margin-top:8px;">Session will close in ${timeStr} if not enough players join.</div>`;
     }
   }, 1000);
 }
 
 function updateWaitingRoom(info) {
   const [countdown, secsLeft] = getWaitRoomInfo();
-  const n = getNumberCurrentPlayers();
   const el = document.getElementById('messageWaitingRoom');
-  if (countdown) {
-    el.innerHTML = `<div style="color:var(--exit)">${n} / ${NUM_PLAYERS} players ready — starting in ${secsLeft}s…</div>`;
+  // ai pool: keep "looking" up during the countdown too (see startSession)
+  if (countdown && POOL === 'hh') {
+    el.innerHTML = `<div style="color:var(--exit)">Teammate found! Starting in ${secsLeft}s…</div>`;
   } else {
-    el.innerHTML =
-      `<div>${n} / ${NUM_PLAYERS} players connected. Waiting for ${NUM_PLAYERS - n} more…</div>
-       <div style="color:#555;font-size:12px;margin-top:8px;">Session will close if not enough players join within 5 minutes.</div>`;
+    el.innerHTML = WAITING_MSG;
   }
 }
 
+// In the ai pool the session starts instantly (only one participant is
+// needed). An instant match is a giveaway that the teammate isn't a person,
+// so wait a random 10-30s on the "looking for your teammate" screen first,
+// then show "Teammate found!" like the hh pool does.
+const AI_POOL_FAKE_WAIT_MS = [10000, 30000];
+
 function startSession() {
   if (_waitingRoomTimeoutId) { clearInterval(_waitingRoomTimeoutId); _waitingRoomTimeoutId = null; }
-  document.getElementById('waitingRoomScreen').style.display = 'none';
-  document.getElementById('gameScreen').style.display = 'flex';
-  initGame();
+  const go = () => {
+    document.getElementById('waitingRoomScreen').style.display = 'none';
+    document.getElementById('gameScreen').style.display = 'flex';
+    initGame();
+  };
+  if (POOL !== 'ai') { go(); return; }
+  const [lo, hi] = AI_POOL_FAKE_WAIT_MS;
+  const wait = lo + Math.random() * (hi - lo);
+  document.getElementById('messageWaitingRoom').innerHTML = WAITING_MSG;
+  setTimeout(() => {
+    let n = 5;
+    const el = document.getElementById('messageWaitingRoom');
+    const tick = () => {
+      el.innerHTML = `<div style="color:var(--exit)">Teammate found! Starting in ${n}s…</div>`;
+      if (n-- <= 0) { clearInterval(iv); go(); }
+    };
+    const iv = setInterval(tick, 1000);
+    tick();
+  }, wait);
 }
 
 function updateOngoingSession() {}
@@ -657,6 +750,7 @@ function initGame() {
   })();
 
   startLeaseHeartbeat();
+  seedCondition();
   seedLevelIfNeeded();
   if (AI_MODE) registerAIPlayer();
 }
@@ -673,24 +767,184 @@ function writePlayerName() {
 }
 
 function renderPlayerPanel() {
-  const myColor = playerColorMap[thisPlayerId]?.color ?? 0;
-  ['pb1','pb2','pb3'].forEach((id, i) => {
-    document.getElementById(id).classList.toggle('active', i === myColor);
-  });
-  if (!AI_MODE && NUM_PLAYERS < 3) {
-    const pb3 = document.getElementById('pb3');
-    if (pb3) pb3.style.display = 'none';
+  // Row 1 is always you. Row 2 (green) / row 3 (purple) is the teammate,
+  // shown once the condition is known (applyFraming), so it can't flash
+  // the wrong label first.
+  document.getElementById('pb1').classList.add('active');
+  ['pb2', 'pb3'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = 'none'; });
+}
+
+// ─────────────────────────────────────────
+//  Condition + framing (labels are drawn per window)
+// ─────────────────────────────────────────
+let conditionSnap = {};          // { pool, frame, aiType, seededBy, seededAt }
+let _conditionRecorded = false;
+
+const currentFrame = () => conditionSnap.frame || null;
+
+let _iRandomized = false;          // this client holds the session's randomization slot
+let _assignment = 'pending';
+
+// One client per session (the lowest player id) draws the condition with
+// blockRandomization, then writes it to the shared 'condition' node; the
+// other client just reads it. firebasepsych is loaded on demand so a
+// problem there can't stop the game from loading.
+async function seedCondition() {
+  let proposed;
+  if (FRAME_OVERRIDE) {
+    proposed = { aiType: POOL === 'ai' ? (AI_OVERRIDE || 'initiator') : 'none', frame: FRAME_OVERRIDE };
+    _assignment = 'forced';
+  } else {
+    const ids = (getCurrentPlayerIds() || []).slice().sort();
+    const iAmRandomizer = ids.length === 0 || ids[0] === thisPlayerId;
+    if (!iAmRandomizer) {
+      // Wait for the randomizer's write; if it never comes, fall back.
+      await new Promise(r => setTimeout(r, 15000));
+      if (currentFrame()) return;
+      _assignment = 'random_fallback_waited';
+    }
+    const conds = CONDITIONS[POOL];
+    let idx = null;
+    if (iAmRandomizer) {
+      try {
+        const fp = await import('./firebasepsych1.0.js');
+        idx = (await fp.blockRandomization(studyId, RANDOMIZATION_NAME, conds.length, MAX_SESSION_MINUTES, 1))[0];
+        _iRandomized = true;
+        _assignment = 'block';
+      } catch (e) {
+        console.error('[condition] blockRandomization failed, using random', e);
+        _assignment = 'random_fallback';
+      }
+    }
+    if (idx === null || idx === undefined) idx = Math.floor(Math.random() * conds.length);
+    proposed = { ...conds[idx], condIndex: idx };
   }
-  if (AI_MODE && NUM_PLAYERS === 1) {
-    const pb2 = document.getElementById('pb2');
-    if (pb2) pb2.style.display = 'none';
+  proposed = { ...proposed, pool: POOL, assignment: _assignment };
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const ok = await updateStateTransaction('condition', 'seed', proposed);
+    if (ok || currentFrame()) return;
+    await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
   }
+}
+
+async function finalizeConditionSlot() {
+  if (!_iRandomized) return;
+  _iRandomized = false;
+  try {
+    const fp = await import('./firebasepsych1.0.js');
+    await fp.finalizeBlockRandomization(studyId, RANDOMIZATION_NAME);
+  } catch (e) { console.error('[condition] finalize failed', e); }
+}
+
+/** Is `pid` shown as a robot in THIS window? */
+function shownAsRobot(pid) {
+  if (pid === thisPlayerId) return false;
+  const isAI = pid === AI_PLAYER_ID;
+  // 'swap': ai pool -> the AI is shown as a person; hh pool -> the other
+  // participant is shown as a robot (in both windows, so it's symmetric).
+  return currentFrame() === 'swap' ? !isAI : isAI;
+}
+
+function displayNameFor(pid) {
+  if (pid === thisPlayerId) return playerName;
+  const info = playerColorMap[pid] || {};
+  if (shownAsRobot(pid)) return ROBOT_LABEL;
+  return pid === AI_PLAYER_ID ? (info.humanName || 'Player') : (info.name || 'Player');
+}
+
+function colorFor(pid) {
+  if (pid === thisPlayerId) return 0;
+  return shownAsRobot(pid) ? AI_COLOR : HUMAN_COLOR;
+}
+
+function getTeammateId() {
+  return Object.keys(playerColorMap).find(pid => pid !== thisPlayerId) || null;
+}
+
+function applyFraming() {
+  if (!currentFrame()) return;
+  Object.keys(playerColorMap).forEach(pid => { playerColorMap[pid].color = colorFor(pid); });
+  const mate = getTeammateId();
+  const mateColor = mate ? colorFor(mate) : null;
+  document.getElementById('pb2').style.display = mateColor === HUMAN_COLOR ? '' : 'none';
+  document.getElementById('pb3').style.display = mateColor === AI_COLOR ? '' : 'none';
+  Object.keys(playerColorMap).forEach(updatePlayerNameDisplay);
+  updateVoteDisplay(currentRawVoteCache);
+  if (!_conditionRecorded) {
+    _conditionRecorded = true;
+    updateStateDirect(`players/${thisPlayerId}`, {
+      pool: POOL, frame: currentFrame(), aiType: conditionSnap.aiType || 'none',
+    }, 'condition');
+  }
+  refreshTeamIntro();
 }
 
 async function seedLevelIfNeeded() {
   try {
     await updateStateTransaction('level', 'seed', {});
   } catch (e) { /* already seeded */ }
+}
+
+// ─────────────────────────────────────────
+//  Team intro screen (before level 1)
+// ─────────────────────────────────────────
+// Tells each player who their teammate is, in this window's framing.
+// Both windows count down to the same level.playAt (server clock).
+let _introTimerId = null;
+
+function showTeamIntro() {
+  let el = document.getElementById('teamIntro');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'teamIntro';
+    el.style.cssText = 'position:fixed;inset:0;z-index:1500;background:rgba(0,0,0,.92);display:flex;align-items:center;justify-content:center;';
+    document.body.appendChild(el);
+  }
+  el.style.display = 'flex';
+  refreshTeamIntro();
+  clearInterval(_introTimerId);
+  _introTimerId = setInterval(refreshTeamIntro, 250);
+}
+
+function hideTeamIntro() {
+  clearInterval(_introTimerId);
+  _introTimerId = null;
+  const el = document.getElementById('teamIntro');
+  if (el) el.style.display = 'none';
+}
+
+function refreshTeamIntro() {
+  const el = document.getElementById('teamIntro');
+  if (!el || el.style.display === 'none') return;
+  const mate = getTeammateId();
+  const colors = ['#f4c400', '#44cc44', '#9b59ff'];
+  const secs = Math.max(0, Math.ceil((Number(currentLevelSnap?.playAt || 0) - serverNow()) / 1000));
+  let mateHtml = '<div style="color:#888;">Getting your team ready…</div>';
+  if (mate && currentFrame()) {
+    const robot = shownAsRobot(mate);
+    const c = colors[colorFor(mate)];
+    mateHtml = `
+      <div style="display:flex;align-items:center;gap:12px;justify-content:center;">
+        <div style="width:22px;height:22px;border-radius:50%;background:${c};box-shadow:0 0 8px ${c};"></div>
+        <div style="font-size:20px;font-weight:600;color:${c};">${displayNameFor(mate)}</div>
+      </div>
+      <div style="color:#ccc;margin-top:10px;font-size:15px;">
+        ${robot ? 'Your teammate is a <b>robot player</b> (controlled by a computer).'
+                : 'Your teammate is <b>another participant</b>, playing live with you.'}
+      </div>`;
+  }
+  el.innerHTML = `
+    <div class="survey-card" style="text-align:center;min-width:420px;">
+      <div class="card-title" style="margin-bottom:14px;">Your team</div>
+      <div style="display:flex;align-items:center;gap:10px;justify-content:center;margin-bottom:18px;color:#f4c400;">
+        <div style="width:16px;height:16px;border-radius:50%;background:#f4c400;"></div>
+        <div>You: ${playerName}</div>
+      </div>
+      ${mateHtml}
+      <div style="margin-top:22px;font-family:'Space Mono',monospace;color:var(--timer-color);">
+        ${currentLevelSnap?.playAt ? `The game starts in ${secs}s…` : ''}
+      </div>
+    </div>`;
 }
 
 // ─────────────────────────────────────────
@@ -838,6 +1092,7 @@ let myVote = null;
 function castVote(blockId, dir) {
   // No votes once the timer has hit 0 or outside the voting phase.
   if (_votingClosed || currentPhaseSnap?.current !== 'voting') return;
+  if (currentLevelSnap?.state !== 'play') return;
   if (myVote && myVote.blockId === blockId && myVote.dir === dir) {
     myVote = null;
   } else {
@@ -898,7 +1153,8 @@ function updateVoteDisplay(votesForEvent) {
   const colorValues = ['#f4c400', '#44cc44', '#9b59ff'];
 
   Object.entries(playerColorMap).forEach(([pid, info]) => {
-    const colorIdx = typeof info.color === 'number' ? info.color : 0;
+    if (typeof info.color !== 'number') return;   // label not known yet
+    const colorIdx = info.color;
     const pvEl = document.getElementById('pv' + (colorIdx + 1));
     const v = playerVotes[pid];
 
@@ -972,11 +1228,18 @@ let _lastPhaseKey = '';
 
 function renderPhase(p) {
   if (!p || !p.current) return;
+  // Nothing votable outside 'play' (intro, surveys). Don't record the key,
+  // so the round renders normally once play starts.
+  if (p.current === 'voting' && currentLevelSnap?.state !== 'play') {
+    setButtonsEnabled(false);
+    return;
+  }
   const key = `${p.current}|${p.endTime}`;
   if (key === _lastPhaseKey) return;
   _lastPhaseKey = key;
 
   if (p.current === 'voting') {
+    closeProbe();
     _votingClosed = false;
     setButtonsEnabled(true);
     startLocalTimer(p.endTime);
@@ -1066,6 +1329,11 @@ function applyBoardState(event, state) {
     }
   });
   clearVoteDisplay();
+  if (state.probeStats) _probeStats = state.probeStats;
+  if (state.probe) {
+    _activeProbe = { event, openedAt: Number(state.probeOpenedAt || serverNow()) };
+    openProbe(event, state);
+  }
   if (state.won) updateStateTransaction('level', 'toSurvey', { reason: 'cleared' });
 }
 
@@ -1082,6 +1350,157 @@ function clearVoteDisplay() {
   myVote = null;
 }
 
+
+// ─────────────────────────────────────────
+//  Probes
+// ─────────────────────────────────────────
+let _probeStats   = {};    // { seen, probed, lastProbeEvent }, latest from blocks/{event}
+let _activeProbe  = null;  // { event, openedAt }
+let _probeAnswers = {};    // event -> { pid: answer }
+let _probeOpen    = null;  // this window's open probe: { event, state, shownAt, submitted }
+
+const _bfsCache = new Map();
+function cachedBfs(positions, meta) {
+  const key = currentLevel + '|' + encodeBoardState(positions);
+  if (!_bfsCache.has(key)) _bfsCache.set(key, bfsDistance({ ...positions }, meta));
+  return _bfsCache.get(key);
+}
+
+function openProbe(event, state) {
+  if (_probeOpen && _probeOpen.event === event) return;
+  _probeOpen = { event, state, shownAt: 0, submitted: false, touched: { understand: false, withme: false } };
+  setTimeout(() => renderProbe(event), 700);   // let the move animation finish first
+}
+
+function sliderHtml(id, question, left, right) {
+  const ticks = [1,2,3,4,5,6,7].map(v => `<span>${v}</span>`).join('');
+  return `
+    <div style="margin:16px 0;">
+      <div style="color:#eee;font-weight:600;margin-bottom:8px;">${question}</div>
+      <input type="range" id="${id}" min="1" max="7" step="1" value="4"
+        style="width:100%;accent-color:#666;" data-touched="0">
+      <div style="display:flex;justify-content:space-between;font-size:11px;color:#777;padding:0 4px;">${ticks}</div>
+      <div style="display:flex;justify-content:space-between;font-size:12px;color:#aaa;margin-top:2px;">
+        <span>${left}</span><span>${right}</span></div>
+    </div>`;
+}
+
+function renderProbe(event) {
+  if (!_probeOpen || _probeOpen.event !== event || _probeOpen.submitted) return;
+  let el = document.getElementById('probeOverlay');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'probeOverlay';
+    el.style.cssText = 'position:fixed;inset:0;z-index:1200;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;';
+    document.body.appendChild(el);
+  }
+  _probeOpen.shownAt = serverNow();
+  el.innerHTML = `
+    <div class="survey-card" style="width:480px;">
+      <div class="card-title">Quick check-in</div>
+      ${sliderHtml('probeUnderstand', 'How well do you understand what your teammate is doing?', 'Not at all', 'Completely')}
+      ${sliderHtml('probeWithMe', 'Right now, my teammate is…', 'Working against me', 'Working with me')}
+      <div style="font-size:11px;color:#777;">Move both sliders to continue. Reminder: press ↑ / ↓ any time to show you like / don't like your teammate's play.</div>
+      <button id="probeSubmit" disabled style="opacity:.4;">Continue</button>
+    </div>`;
+  el.style.display = 'flex';
+  const btn = el.querySelector('#probeSubmit');
+  const check = () => {
+    const ok = ['probeUnderstand', 'probeWithMe'].every(id => el.querySelector('#' + id).dataset.touched === '1');
+    btn.disabled = !ok; btn.style.opacity = ok ? '1' : '.4';
+  };
+  ['probeUnderstand', 'probeWithMe'].forEach(id => {
+    const sl = el.querySelector('#' + id);
+    const touch = () => { sl.dataset.touched = '1'; sl.style.accentColor = '#2a9d8f'; check(); };
+    sl.addEventListener('input', touch);
+    sl.addEventListener('change', touch);
+  });
+  btn.onclick = () => submitProbe(event);
+}
+
+function probeRecord(event, extra) {
+  const st = (_probeOpen && _probeOpen.state) || {};
+  const mate = getTeammateId();
+  return {
+    level: currentLevel,
+    frame: currentFrame(),
+    labelShown: mate && shownAsRobot(mate) ? 'robot' : 'person',
+    roundType: st.roundTypes ? (st.roundTypes[thisPlayerId] || null) : null,
+    stratum: st.stratum || null,
+    shownAt: _probeOpen ? _probeOpen.shownAt : 0,
+    ...extra,
+  };
+}
+
+function submitProbe(event) {
+  if (!_probeOpen || _probeOpen.event !== event || _probeOpen.submitted) return;
+  const el = document.getElementById('probeOverlay');
+  const understand = Number(el.querySelector('#probeUnderstand').value);
+  const withMe     = Number(el.querySelector('#probeWithMe').value);
+  const now = serverNow();
+  _probeOpen.submitted = true;
+  updateStateDirect(`probeAnswers/${event}/${thisPlayerId}`, probeRecord(event, {
+    understand, withMe, submittedAt: now, rtMs: _probeOpen.shownAt ? now - _probeOpen.shownAt : null,
+  }), 'probe answer');
+  el.innerHTML = `<div class="survey-card"><div class="lc-sub">Thanks! Resuming…</div></div>`;
+}
+
+/** Called when the next voting round starts. Logs a missed probe if unanswered. */
+function closeProbe() {
+  if (_probeOpen && !_probeOpen.submitted) {
+    _probeOpen.submitted = true;
+    updateStateDirect(`probeAnswers/${_probeOpen.event}/${thisPlayerId}`,
+      probeRecord(_probeOpen.event, { missed: true, submittedAt: serverNow() }), 'probe missed');
+  }
+  _probeOpen = null;
+  const el = document.getElementById('probeOverlay');
+  if (el) el.style.display = 'none';
+}
+
+// ─────────────────────────────────────────
+//  Like / dislike reactions
+// ─────────────────────────────────────────
+// ↑ / ↓ keys or the 👍 / 👎 buttons, any time during play. Written to
+// reactions/{pid}/{n}, which no client listens to, so the teammate never
+// sees them. Each one also lands in the event log with server time.
+let _reactionCount = 0;
+let _reactionFlashId = null;
+
+function sendReaction(value, source) {
+  if (document.getElementById('gameScreen').style.display === 'none') return;
+  if (currentLevelSnap?.state !== 'play') return;
+  const n = _reactionCount++;
+  updateStateDirect(`reactions/${thisPlayerId}/${n}`, {
+    value,                                   // +1 like, -1 dislike
+    source,                                  // 'key' | 'button'
+    t: serverNow(),
+    level: currentLevel,
+    event: currentLevelSnap?.eventNumber || 0,
+    phase: currentPhaseSnap?.current || null,
+    probeOpen: !!(_probeOpen && !_probeOpen.submitted),
+    frame: currentFrame(),
+  }, value > 0 ? 'like' : 'dislike');
+  const fl = document.getElementById('reactionFlash');
+  if (fl) {
+    fl.textContent = value > 0 ? '👍 noted' : '👎 noted';
+    fl.style.color = value > 0 ? '#2a9d8f' : '#e63946';
+    clearTimeout(_reactionFlashId);
+    _reactionFlashId = setTimeout(() => { fl.textContent = 'Only you can see this'; fl.style.color = ''; }, 900);
+  }
+}
+
+document.getElementById('likeBtn').addEventListener('click', () => sendReaction(1, 'button'));
+document.getElementById('dislikeBtn').addEventListener('click', () => sendReaction(-1, 'button'));
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+  if (document.getElementById('gameScreen').style.display === 'none') return;
+  // Arrow keys on a focused slider/field (e.g. in a probe) adjust that field.
+  const tag = (e.target && e.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  e.preventDefault();          // don't scroll the page
+  if (e.repeat) return;        // holding the key counts once
+  sendReaction(e.key === 'ArrowUp' ? 1 : -1, 'key');
+});
 
 // ─────────────────────────────────────────
 //  BFS solver (used by AI player)
@@ -1191,11 +1610,15 @@ console.log('[AI] precomputed initial good moves:', LEVEL_INITIAL_GOOD_MOVES.map
 function registerAIPlayer() {
   if (!AI_MODE || _aiRegistered) return;
   _aiRegistered = true;
+  // humanName: what the AI is called when it is shown as a person
+  // (same name pool as participants, never the same as yours).
+  let humanName = generateRandomName();
+  while (humanName === playerName) humanName = generateRandomName();
   updateStateDirect(`players/${AI_PLAYER_ID}`,
-    { name: AI_PLAYER_NAME, isAI: true },
+    { name: AI_PLAYER_NAME, humanName, isAI: true },
     'register AI player');
-  playerColorMap[AI_PLAYER_ID] = { name: AI_PLAYER_NAME, color: AI_COLOR };
-  updatePlayerNameDisplay(AI_PLAYER_ID);
+  playerColorMap[AI_PLAYER_ID] = { name: AI_PLAYER_NAME, humanName };
+  applyFraming();
 }
 
 async function scheduleAIVote() {
@@ -1213,6 +1636,7 @@ async function scheduleAIVote() {
 
 async function castAIVote() {
   if (!AI_MODE) return;
+  if (currentLevelSnap?.state !== 'play') return;
   // Re-confirm at cast time too -- scheduleAIVote's confirmation was up to
   // 4100ms ago; control could have legitimately changed hands since then.
   if (!(await attemptLeaseRenewal())) return;
@@ -1730,6 +2154,13 @@ function startLeaseHeartbeat() {
 async function maybeAdvancePhase() {
   const p = currentPhaseSnap;
   if (!p || !iAmController) return;
+  if (currentLevelSnap?.state === 'intro') {
+    if (serverNow() >= Number(currentLevelSnap.playAt || 0)) {
+      const ok = await updateStateTransaction('level', 'startPlay', {});
+      if (ok) await updateStateTransaction('phase', 'restartVoting', { eventNumber: currentLevelSnap?.eventNumber || 0 });
+    }
+    return;
+  }
   if (currentLevelSnap?.state === 'survey' || currentLevelSnap?.state === 'ended' || currentLevelSnap?.state === 'redirecting') return;
 
   try {
@@ -1750,6 +2181,18 @@ async function maybeAdvancePhase() {
         // became controller may still hold an older round's cache).
         const roundVotes = (_rawVoteCacheEvent === currentEvent) ? { ...currentRawVoteCache } : {};
         const { moves, newPositions, won } = computeRound(roundVotes);
+        // Round type + probe decision (see rh_probes.js)
+        const humans  = getHumanPlayerIds().sort();
+        const players = POOL === 'ai' ? [...humans, AI_PLAYER_ID] : humans;
+        const cls = classifyRound(roundVotes, players, humans, POOL);
+        const endAt = currentLevelSnap?.endAt || MAX_ROUNDS_PER_LEVEL;
+        const dec = decideProbe(_probeStats, cls.stratum, STRATA[POOL], currentEvent, {
+          won, lastRoundOfLevel: (currentEvent + 1) >= endAt,
+        });
+        _probeStats = dec.stats;
+        const meta = levelMeta(currentLevel);
+        const bfsBefore = cachedBfs(blockPositions, meta);
+        const bfsAfter  = won ? 0 : cachedBfs(newPositions, meta);
         // moves/{event} kept in the same format as before, for the analysis pipeline
         for (const [bid, move] of Object.entries(moves)) {
           await updateStateDirect(`moves/${currentEvent}/${bid}`, move, 'computed move');
@@ -1766,7 +2209,15 @@ async function maybeAdvancePhase() {
             counted: Object.fromEntries(Object.entries(roundVotes)
               .filter(([, v]) => v && v.blockId)
               .map(([pid, v]) => [pid, { blockId: v.blockId, dir: v.dir }])),
-            voteEndTime: Number(p.endTime || 0) },
+            voteEndTime: Number(p.endTime || 0),
+            frame: currentFrame(),
+            roundRelation: cls.relation,          // agree | different | conflict | solo | none
+            roundTypes: cls.perspective,          // per participant: ... | partner_only | you_only
+            stratum: cls.stratum,
+            bfsBefore: Number.isFinite(bfsBefore) ? bfsBefore : -1,
+            bfsAfter:  Number.isFinite(bfsAfter)  ? bfsAfter  : -1,
+            probe: dec.probe, probeP: dec.p, probeStats: dec.stats,
+            probeOpenedAt: dec.probe ? serverNow() : 0 },
           'board state');
         currentRawVoteCache = {};
         await updateStateDirect(`votes/${currentEvent}`, null, 'clear votes');
@@ -1774,6 +2225,14 @@ async function maybeAdvancePhase() {
 
     } else if (p.current === 'moving') {
       const currentEvent = currentLevelSnap?.eventNumber || 0;
+      // A probe opened after the last round: wait until every participant
+      // answered (or the timeout passes) before starting the next round.
+      const pe = currentEvent - 1;
+      if (_activeProbe && _activeProbe.event === pe) {
+        const answers = _probeAnswers[pe] || {};
+        const allDone = getHumanPlayerIds().every(h => answers[h]);
+        if (!allDone && serverNow() < _activeProbe.openedAt + PROBE_TIMEOUT_MS) return;
+      }
       if (currentEvent >= (currentLevelSnap?.endAt || MAX_ROUNDS_PER_LEVEL)) {
         await updateStateTransaction('level', 'toSurvey', { reason: 'time' });
         return;
@@ -1803,16 +2262,24 @@ function receiveStateChange(pathNow, nodeName, newState, typeChange) {
     if (data && data.name) {
       if (!playerColorMap[pid]) playerColorMap[pid] = {};
       playerColorMap[pid].name = data.name;
-      if (pid !== thisPlayerId) {
-        // This file only ever has "me" + at most one other human + the AI —
-        // never two other humans to distinguish between. So color assignment
-        // needs no arithmetic at all: self is always 0 (set in assignColors),
-        // the AI is always AI_COLOR, and the one other human (if present) is
-        // always color 1. No arrival-index math, no possibility of collision.
-        playerColorMap[pid].color = (pid === AI_PLAYER_ID) ? AI_COLOR : 1;
-      }
-      updatePlayerNameDisplay(pid);
+      if (data.humanName) playerColorMap[pid].humanName = data.humanName;
+      // Colors/labels depend on the condition; applyFraming sets them once
+      // the condition is known (and again whenever a player arrives).
+      if (currentFrame()) applyFraming();
+      if (currentFrame()) updatePlayerNameDisplay(pid);
     }
+    return;
+  }
+
+  if (pathNow === 'probeAnswers') {
+    _probeAnswers[parseInt(nodeName)] = newState || {};
+    return;
+  }
+
+  if (pathNow === 'condition') {
+    conditionSnap[nodeName] = newState;
+    if (nodeName === 'aiType' && POOL === 'ai' && ['initiator', 'follower'].includes(newState)) AI_MODE = newState;
+    if (nodeName === 'frame') applyFraming();
     return;
   }
 
@@ -1874,6 +2341,7 @@ function receiveStateChange(pathNow, nodeName, newState, typeChange) {
     if (nodeName === 'endAt')       currentLevelSnap.endAt = newState;
     if (nodeName === 'reason')      currentLevelSnap.reason = newState;
     if (nodeName === 'surveyDone')  currentLevelSnap.surveyDone = newState;
+    if (nodeName === 'playAt')      currentLevelSnap.playAt = newState;
     if (nodeName === 'eventNumber') {
       currentLevelSnap.eventNumber = newState;
       if (currentPhaseSnap) currentPhaseSnap.eventNumber = newState;
@@ -1898,14 +2366,23 @@ function updatePlayerNameDisplay(pid) {
   const info = playerColorMap[pid];
   if (!info || typeof info.color !== 'number') return;
   const nameEl = document.getElementById('pname' + (info.color + 1));
-  if (nameEl) nameEl.textContent = info.name + (pid === thisPlayerId ? ' (you)' : '');
+  if (nameEl) nameEl.textContent = displayNameFor(pid) + (pid === thisPlayerId ? ' (you)' : '');
 }
 
 function renderLevelFromAuthority(L) {
   if (!L) return;
   currentLevel = L.index;
 
+  if (L.state === 'intro') {
+    initGrid();
+    renderLevel(L.index || 0);
+    setButtonsEnabled(false);
+    showTeamIntro();
+    return;
+  }
+
   if (L.state === 'play') {
+    hideTeamIntro();
     const lcScreen = document.getElementById('levelCompleteScreen');
     if (lcScreen) lcScreen.style.display = 'none';
     initGrid();
@@ -1981,6 +2458,36 @@ function evaluateUpdate(path, state, action, args) {
         },
       };
     }
+    if (action === 'restartVoting') {
+      // Fresh 5s voting round right when play starts (after the intro), so
+      // round 0 isn't cut short by time that passed during the intro.
+      const { eventNumber: passedEvent } = args || {};
+      if (controller !== me || now > (leaseUntil + PHASE_DRIFT_MS)) return { isAllowed: false, newState: null };
+      return {
+        isAllowed: true,
+        newState: {
+          current: 'voting',
+          endTime: now + VOTING_DURATION * 1000,
+          controllerId: me,
+          leaseUntil: now + PHASE_LEASE_MS,
+          version: version + 1,
+          eventNumber: passedEvent !== undefined ? passedEvent : (state?.eventNumber || 0),
+        },
+      };
+    }
+    return { isAllowed: false, newState: null };
+  }
+
+  if (path === 'condition') {
+    // First client to seed wins; everyone else reads the same condition.
+    if (action === 'seed' && !(state && state.frame)) {
+      const a = args || {};
+      return { isAllowed: true, newState: {
+        pool: a.pool, frame: a.frame, aiType: a.aiType || 'none',
+        condIndex: a.condIndex ?? -1, assignment: a.assignment || 'unknown',
+        seededBy: me, seededAt: now,
+      } };
+    }
     return { isAllowed: false, newState: null };
   }
 
@@ -1995,13 +2502,18 @@ function evaluateUpdate(path, state, action, args) {
         return {
           isAllowed: true,
           newState: {
-            index: 0, state: 'play',
+            index: 0, state: 'intro', playAt: now + INTRO_MS,
             startAt: 0, endAt: MAX_ROUNDS_PER_LEVEL,
             reason: null, controllerId: null, leaseUntil: 0,
             surveyDone: {}, eventNumber: 0,
           },
         };
       }
+      return { isAllowed: false, newState: null };
+    }
+
+    if (action === 'startPlay') {
+      if (stateName === 'intro') return { isAllowed: true, newState: { ...L, state: 'play' } };
       return { isAllowed: false, newState: null };
     }
 
@@ -2162,7 +2674,7 @@ function showFinalSurvey() {
   Object.entries(playerColorMap).forEach(([pid, info]) => {
     if (pid === thisPlayerId) return;
     const colorIdx = info.color ?? 0;
-    const name = info.name || `Player ${colorIdx + 1}`;
+    const name = displayNameFor(pid);   // the name this player saw in the game
 
     const block = document.createElement('div');
     const colorValues = ['#f4c400', '#44cc44', '#9b59ff'];
@@ -2209,6 +2721,12 @@ function showFinalSurvey() {
       <div class="likert-row mb-2"><span>Completely disagree</span>
         ${[1,2,3,4,5,6,7].map(v=>`<label><input type="radio" name="human-${pid}" value="${v}"> ${v}</label>`).join(' ')}
         <span>Completely agree</span></div>
+      <label><strong>Do you think this teammate was a person or a computer program?</strong></label>
+      <div class="likert-row mb-2">
+        <label><input type="radio" name="perceived-${pid}" value="person"> A person</label>
+        <label><input type="radio" name="perceived-${pid}" value="computer"> A computer program</label>
+        <label><input type="radio" name="perceived-${pid}" value="unsure"> Not sure</label>
+      </div>
       <label><strong>How would you describe this teammate? (min 20 chars)</strong></label><br>
       <textarea id="desc-${pid}" rows="3" style="width:100%;max-width:500px;margin-top:5px;background:#111;border:1px solid #333;color:#eee;border-radius:4px;padding:8px;"></textarea>
     `;
@@ -2245,7 +2763,7 @@ function submitFinalSurvey() {
   Object.entries(playerColorMap).forEach(([pid, info]) => {
     if (pid === thisPlayerId) return;
     const colorIdx = typeof info.color === 'number' ? info.color : 0;
-    const fields = ['collab','team','competent','intentionthem','intentionmy','easy','fun','similar','human'];
+    const fields = ['collab','team','competent','intentionthem','intentionmy','easy','fun','similar','human','perceived'];
     const responses = {};
     fields.forEach(f => {
       const el = document.querySelector(`input[name="${f}-${pid}"]:checked`);
@@ -2257,6 +2775,9 @@ function submitFinalSurvey() {
     teammateResponses[pid] = {
       teammateId: pid,
       teammateName: info.name,
+      nameShown: displayNameFor(pid),
+      labelShown: shownAsRobot(pid) ? 'robot' : 'person',
+      actualType: pid === AI_PLAYER_ID ? 'computer' : 'person',
       displayColor: colorIdx,
       ...responses,
       description: desc
@@ -2277,12 +2798,8 @@ function submitFinalSurvey() {
   // Save this player's responses
   updateStateDirect(`players/${thisPlayerId}`, { prolificId, teammates: teammateResponses }, 'finalSurvey');
 
-  const otherNames = Object.entries(playerColorMap)
-    .filter(([pid]) => pid !== thisPlayerId)
-    .map(([, info]) => info.name || 'another player')
-    .join(' and ');
   document.getElementById('messageFinish').innerHTML =
-    `<p>Thank you! Your responses have been recorded. Please do not close the tab — after your teammate submits their response, you will be redirected automatically.</p><p>Waiting for ${otherNames} to finish…</p>`;
+    `<p>Thank you! Your responses have been recorded. Please keep this tab open, the next page will load in a moment…</p>`;
 
   // Mark this player done; when all players are done the state flips to 'redirecting'
   // and renderLevelFromAuthority fires redirectToProlific() on every client simultaneously.
@@ -2299,12 +2816,30 @@ function submitFinalSurvey() {
   })();
 }
 
+// Debrief, shown to everyone at the very end (after the final survey and the
+// person/computer question). Tells each player what their teammate really
+// was. REPLACE DEBRIEF_TEXT with the IRB-approved wording.
+const PROLIFIC_URL = 'https://app.prolific.com/submissions/complete?cc=C1QNECVZ';
+const DEBRIEF_TEXT = `In this study we are interested in how people work with teammates
+  they believe are people or computer programs. To study this, in some sessions the
+  teammate was described differently from what it really was. [IRB-approved debrief
+  text goes here, including contact information and the option to withdraw your data.]`;
+
 function redirectToProlific() {
-  document.getElementById('messageFinish').innerHTML =
-    '<p>All done! Redirecting to Prolific…</p>';
-  setTimeout(() => {
-    window.location.href = 'https://app.prolific.com/submissions/complete?cc=C1QNECVZ';
-  }, 1500);
+  finalizeConditionSlot();   // this session counts as completed for balancing
+  const mate = getTeammateId();
+  const actual = mate === AI_PLAYER_ID ? 'a computer program (the robot player AI)' : 'another participant';
+  const shown = mate && shownAsRobot(mate) ? 'a robot player' : 'another participant';
+  document.getElementById('postTrialForm').style.display = 'none';
+  document.getElementById('messageFinish').innerHTML = `
+    <div class="teammate-block">
+      <h4 style="color:#eee;">Thank you, and about this study</h4>
+      <p style="color:#ccc;">${DEBRIEF_TEXT}</p>
+      <p style="color:#ccc;">During the game, your teammate was shown to you as <b>${shown}</b>.
+         Your teammate was actually <b>${actual}</b>.</p>
+      <a class="submit-btn" style="display:inline-block;text-decoration:none;" href="${PROLIFIC_URL}">Return to Prolific to complete the study</a>
+    </div>`;
+  window.scrollTo(0, 0);
 }
 
 function generateRandomName() {
