@@ -21,6 +21,7 @@ import {
   readState
 } from "/mplib/src/mplib.js";
 
+import { resolveMoves, netVotes } from "./rh_rules.js";
 import { createStaticBayesianAgent } from "./ai_bayesian_static.js";
 import { createDynamicFZBayesianAgent } from "./ai_bayesian_dynamic_fz.js";
 
@@ -195,11 +196,9 @@ let aiVoteTimeoutId      = null;   // scheduled setTimeout for AI vote this roun
 let _aiRegistered        = false;  // guard: only register once per session
 let _lastAIScheduledKey  = '';     // 'phase|endTime' key — same guard as groupestimation.js
 
-// Moves are buffered here as Firebase fires one child at a time.
-// We apply them all at once when the phase switches to 'moving'.
-let _pendingMoves = {};      // bid → { dc, dr }
-let _pendingMovesEvent = -1; // which event these moves belong to
-let _movesApplied = false;   // guard: apply only once per event
+// Which event currentRawVoteCache belongs to. Reset at each new voting round
+// so leftover votes from an earlier round are never shown or counted again.
+let _rawVoteCacheEvent = -1;
 
 const instructionSteps = [
   {
@@ -931,17 +930,27 @@ function setButtonsEnabled(enabled) {
   });
 }
 
+// renderPhase fires on every phase child change, including the lease renewal
+// every 500ms. Only act when the phase actually changes (current|endTime),
+// otherwise the vote buttons get reset twice a second.
+let _lastPhaseKey = '';
+
 function renderPhase(p) {
   if (!p || !p.current) return;
+  const key = `${p.current}|${p.endTime}`;
+  if (key === _lastPhaseKey) return;
+  _lastPhaseKey = key;
+
   if (p.current === 'voting') {
     startLocalTimer(p.endTime);
     setButtonsEnabled(true);
+    startVotingRoundDisplay();
     // Schedule AI vote once per unique voting round, using phase|endTime as key
     // (same guard as groupestimation.js — more robust than eventNumber which may lag)
     if (AI_MODE) {
-      const key = `voting|${p.endTime}`;
-      if (_lastAIScheduledKey !== key) {
-        _lastAIScheduledKey = key;
+      const aiKey = `voting|${p.endTime}`;
+      if (_lastAIScheduledKey !== aiKey) {
+        _lastAIScheduledKey = aiKey;
         if (IS_BAYESIAN_MODE) {
           scheduleBayesianVote();
         } else {
@@ -952,291 +961,74 @@ function renderPhase(p) {
   } else if (p.current === 'moving') {
     stopLocalTimer();
     setButtonsEnabled(false);
-    // Apply any buffered moves now that phase is confirmed moving
-    maybeApplyPendingMoves();
   }
 }
 
-function maybeApplyPendingMoves() {
-  if (_movesApplied) return;
-  if (currentPhaseSnap?.current !== 'moving') return;
-  // The event number in the phase snap tells us which round just resolved.
-  // Moves were written under moves/{prevEvent}, which is eventNumber - 1
-  // (controller increments eventNumber after writing moves).
-  const resolvedEvent = (currentPhaseSnap.eventNumber || 0) - 1;
-  if (_pendingMovesEvent !== resolvedEvent) return;
-  if (Object.keys(_pendingMoves).length === 0) {
-    // No moves this round — still mark applied and log
-    _movesApplied = true;
-    clearVoteDisplay();
-    return;
+// At the start of every voting round, on every client: drop any votes left
+// over from an earlier round (vote cache, dots, panel arrows, myVote), then
+// redraw only votes that already belong to THIS round. Before this, a round
+// where people voted but nothing moved left last round's dots and myVote in
+// place, so re-clicking the same arrow cancelled instead of voting.
+function startVotingRoundDisplay() {
+  const ev = currentLevelSnap?.eventNumber || 0;
+  if (_rawVoteCacheEvent !== ev) {
+    currentRawVoteCache = {};
+    _rawVoteCacheEvent = ev;
   }
-  _movesApplied = true;
-  const won = applyMoves(_pendingMoves);
-  if (won) {
-    updateStateTransaction('level', 'toSurvey', { reason: 'cleared' });
-  }
-}
-
-// ─────────────────────────────────────────
-//  Move resolution
-// ─────────────────────────────────────────
-function computeMoves(votes) {
-  const counts = {};
-  Object.values(votes || {}).forEach(v => {
-    if (!v) return;
-    if (!counts[v.blockId]) counts[v.blockId] = { fwd: 0, back: 0 };
-    counts[v.blockId][v.dir]++;
-  });
-
-  // Collect intended moves — distance = margin, clamped to board bounds
-  const intended = {};
-  Object.entries(counts).forEach(([bid, c]) => {
-    if (c.fwd === c.back) return;
-    const el = document.getElementById('rh-' + bid);
-    if (!el) return;
-    const dir = el.dataset.dir;
-    const type = el.dataset.type;
-    const pos = blockPositions[bid];
-    if (!pos) return;
-    const size = parseInt(el.dataset.size);
-    const fwdWins = c.fwd > c.back;
-    let n = fwdWins ? (c.fwd - c.back) : (c.back - c.fwd);
-
-    // Clamp n to how far the block can actually move
-    if (dir === 'h') {
-      if (fwdWins) {
-        // Target can exit — allow up to COLS - pos.col (off board), others stop at COLS - size
-        const maxFwd = type === 'target' ? (COLS - pos.col) : (COLS - size - pos.col);
-        n = Math.min(n, Math.max(0, maxFwd));
-      } else {
-        n = Math.min(n, pos.col); // can't go past col 0
-      }
-    } else {
-      if (fwdWins) {
-        n = Math.min(n, ROWS - size - pos.row);
-      } else {
-        n = Math.min(n, pos.row);
-      }
-    }
-
-    // Clamp n further to the nearest stationary block in the path.
-    // The grid-edge clamp above only handles the wall; this handles neighbouring blocks.
-    // Without this, n=2 with 1 cell of space would overshoot into the blocker and
-    // then fail the destination-overlap check, cancelling the move entirely instead
-    // of moving the 1 available cell.
-    for (const [otherId, otherPos] of Object.entries(blockPositions)) {
-      if (otherId === bid) continue;
-      if (otherPos.col >= COLS) continue;
-      const otherEl = document.getElementById('rh-' + otherId);
-      if (!otherEl) continue;
-      const os = parseInt(otherEl.dataset.size);
-      const od = otherEl.dataset.dir;
-
-      if (dir === 'h') {
-        // Other block occupies rows [otherPos.row .. otherPos.row + (od==='v' ? os-1 : 0)]
-        //                     cols [otherPos.col .. otherPos.col + (od==='h' ? os-1 : 0)]
-        const otherRowMin = otherPos.row;
-        const otherRowMax = otherPos.row + (od === 'v' ? os - 1 : 0);
-        const otherColMin = otherPos.col;
-        const otherColMax = otherPos.col + (od === 'h' ? os - 1 : 0);
-        // Our block occupies row pos.row, cols pos.col .. pos.col+size-1
-        if (pos.row >= otherRowMin && pos.row <= otherRowMax) {
-          if (fwdWins && otherColMin >= pos.col + size) {
-            n = Math.min(n, otherColMin - (pos.col + size));
-          } else if (!fwdWins && otherColMax < pos.col) {
-            n = Math.min(n, pos.col - otherColMax - 1);
-          }
-        }
-      } else { // dir === 'v'
-        const otherRowMin = otherPos.row;
-        const otherRowMax = otherPos.row + (od === 'v' ? os - 1 : 0);
-        const otherColMin = otherPos.col;
-        const otherColMax = otherPos.col + (od === 'h' ? os - 1 : 0);
-        // Our block occupies col pos.col, rows pos.row .. pos.row+size-1
-        if (pos.col >= otherColMin && pos.col <= otherColMax) {
-          if (fwdWins && otherRowMin >= pos.row + size) {
-            n = Math.min(n, otherRowMin - (pos.row + size));
-          } else if (!fwdWins && otherRowMax < pos.row) {
-            n = Math.min(n, pos.row - otherRowMax - 1);
-          }
-        }
-      }
-    }
-
-    if (n <= 0) return;
-    const dc = dir === 'h' ? (fwdWins ? n : -n) : 0;
-    const dr = dir === 'v' ? (fwdWins ? n : -n) : 0;
-    intended[bid] = { dc, dr };
-  });
-
-  // Build plans with destination cells for each mover
-  const plans = [];
-  Object.entries(intended).forEach(([bid, { dc, dr }]) => {
-    const pos = blockPositions[bid];
-    if (!pos) return;
-    const el = document.getElementById('rh-' + bid);
-    if (!el) return;
-    const size = parseInt(el.dataset.size);
-    const dir  = el.dataset.dir;
-    const type = el.dataset.type;
-
-    const newCol = pos.col + dc;
-    const newRow = pos.row + dr;
-
-    // Bounds check — target exit is always valid
-    if (type === 'target' && dc > 0 && newCol + size > COLS) {
-      plans.push({ bid, dc, dr, cells: [], isExit: true });
-      return;
-    }
-    // (bounds already clamped in intended — this is just a safety guard)
-    if (dir === 'h' && (newCol < 0 || newCol + size > COLS)) return;
-    if (dir === 'v' && (newRow < 0 || newRow + size > ROWS)) return;
-
-    // Compute destination cells (full footprint at new position)
-    const cells = [];
-    if (dir === 'h') {
-      for (let c = newCol; c < newCol + size; c++) cells.push({ col: c, row: newRow });
-    } else {
-      for (let r = newRow; r < newRow + size; r++) cells.push({ col: newCol, row: r });
-    }
-
-    // Also check against stationary blocks (non-movers)
-    let blockedByStationary = false;
-    for (const cell of cells) {
-      for (const [otherId, otherPos] of Object.entries(blockPositions)) {
-        if (otherId === bid || otherId in intended) continue; // skip self and movers
-        if (otherPos.col >= COLS) continue;
-        const otherEl = document.getElementById('rh-' + otherId);
-        if (!otherEl) continue;
-        const os = parseInt(otherEl.dataset.size);
-        const od = otherEl.dataset.dir;
-        if (od === 'h') {
-          if (otherPos.row === cell.row && cell.col >= otherPos.col && cell.col < otherPos.col + os) {
-            blockedByStationary = true; break;
-          }
-        } else {
-          if (otherPos.col === cell.col && cell.row >= otherPos.row && cell.row < otherPos.row + os) {
-            blockedByStationary = true; break;
-          }
-        }
-      }
-      if (blockedByStationary) break;
-    }
-    if (blockedByStationary) return;
-
-    plans.push({ bid, dc, dr, cells, isExit: false });
-  });
-
-  // Collision check between movers:
-  // If A's destination overlaps B's destination, block BOTH (genuine conflict).
-  // But if B's destination overlaps A's *current* position AND A is moving away,
-  // only block B — A's move is valid and B is trying to move into a cell A is leaving.
-  for (let i = 0; i < plans.length; i++) {
-    for (let j = i + 1; j < plans.length; j++) {
-      const a = plans[i], b = plans[j];
-      if (a.isExit || b.isExit) continue;
-
-      const destOverlap = a.cells.some(ca => b.cells.some(cb => ca.col === cb.col && ca.row === cb.row));
-      if (!destOverlap) continue;
-
-      // Destinations overlap — figure out who's at fault.
-      // Check if B is moving into A's destination (A has right of way since its dest is empty).
-      // Check if A is moving into B's destination (B has right of way).
-      // If both destinations conflict with each other symmetrically, block both.
-      const aPos = blockPositions[a.bid];
-      const bPos = blockPositions[b.bid];
-      const aEl  = document.getElementById('rh-' + a.bid);
-      const bEl  = document.getElementById('rh-' + b.bid);
-      const aSize = parseInt(aEl.dataset.size), aDirEl = aEl.dataset.dir;
-      const bSize = parseInt(bEl.dataset.size), bDirEl = bEl.dataset.dir;
-
-      // Current cells of A and B
-      const aCurrent = [];
-      if (aDirEl === 'h') { for (let c = aPos.col; c < aPos.col + aSize; c++) aCurrent.push({ col: c, row: aPos.row }); }
-      else                { for (let r = aPos.row; r < aPos.row + aSize; r++) aCurrent.push({ col: aPos.col, row: r }); }
-      const bCurrent = [];
-      if (bDirEl === 'h') { for (let c = bPos.col; c < bPos.col + bSize; c++) bCurrent.push({ col: c, row: bPos.row }); }
-      else                { for (let r = bPos.row; r < bPos.row + bSize; r++) bCurrent.push({ col: bPos.col, row: r }); }
-
-      // Does B's destination overlap A's CURRENT cells? (B moving into where A currently is)
-      const bIntoAcurrent = b.cells.some(cb => aCurrent.some(ca => ca.col === cb.col && ca.row === cb.row));
-      // Does A's destination overlap B's CURRENT cells? (A moving into where B currently is)
-      const aIntoBcurrent = a.cells.some(ca => bCurrent.some(cb => ca.col === cb.col && ca.row === cb.row));
-
-      if (bIntoAcurrent && !aIntoBcurrent) {
-        // B is trying to move into A's current spot; A is moving away → only block B
-        b.blocked = true;
-      } else if (aIntoBcurrent && !bIntoAcurrent) {
-        // A is trying to move into B's current spot; B is moving away → only block A
-        a.blocked = true;
-      } else {
-        // Genuine head-on conflict — block both
-        a.blocked = true;
-        b.blocked = true;
-      }
-    }
-  }
-
-  const moves = {};
-  plans.forEach(({ bid, dc, dr, blocked, isExit }) => {
-    if (!blocked) moves[bid] = { dc, dr };
-  });
-  return moves;
-}
-
-// Legacy helper still used by nothing — kept for safety
-function blockAt(col, row, skipId) {
-  for (const [bid, pos] of Object.entries(blockPositions)) {
-    if (bid === skipId || pos.col >= COLS) continue;
-    const el = document.getElementById('rh-' + bid);
-    if (!el) continue;
-    const size = parseInt(el.dataset.size);
-    const dir  = el.dataset.dir;
-    if (dir === 'h') { if (pos.row === row && col >= pos.col && col < pos.col + size) return true; }
-    else              { if (pos.col === col && row >= pos.row && row < pos.row + size) return true; }
-  }
-  return false;
-}
-
-function applyMoves(moves) {
-  let anyMoved = false;
-  let won = false;
-
-  document.querySelectorAll('.rh-block').forEach(el => {
-    const bid = el.dataset.bid;
-    if (!blockPositions[bid]) {
-      blockPositions[bid] = { col: parseInt(el.dataset.col || 0), row: parseInt(el.dataset.row || 0) };
-    }
-  });
-
-  Object.entries(moves).forEach(([bid, move]) => {
-    const dc = Number(move.dc);
-    const dr = Number(move.dr);
-    const pos = blockPositions[bid];
-    if (!pos) { console.warn('no position for', bid); return; }
-    const el = document.getElementById('rh-' + bid);
-    if (!el) return;
-    const size = parseInt(el.dataset.size);
-    const type = el.dataset.type;
-
-    const newCol = pos.col + dc;
-    const newRow = pos.row + dr;
-
-    if (type === 'target' && dc > 0 && newCol + size > COLS) {
-      // Target has slid past the exit — level cleared
-      blockPositions[bid] = { col: COLS, row: pos.row };
-      el.style.display = 'none';
-      won = true;
-    } else {
-      blockPositions[bid] = { col: newCol, row: newRow };
-      updateBlockPosition(bid, newCol, newRow);
-    }
-    anyMoved = true;
-  });
-
   clearVoteDisplay();
-  return won;
+  const mine = currentRawVoteCache[thisPlayerId];
+  if (mine) myVote = { blockId: mine.blockId, dir: mine.dir };
+  highlightMyVoteButton();
+  updateVoteDisplay(currentRawVoteCache);
+}
+
+function highlightMyVoteButton() {
+  document.querySelectorAll('.dir-btn').forEach(b => {
+    b.style.background = 'rgba(0,0,0,.6)';
+    b.style.borderColor = 'rgba(255,255,255,.5)';
+  });
+  if (!myVote) return;
+  const blockEl = document.getElementById('rh-' + myVote.blockId);
+  const btn = blockEl && blockEl.querySelector('.' + myVote.dir + '-btn');
+  if (btn) { btn.style.background = 'rgba(255,255,255,.25)'; btn.style.borderColor = 'white'; }
+}
+
+// ─────────────────────────────────────────
+//  Move resolution (rules live in rh_rules.js)
+// ─────────────────────────────────────────
+function levelMeta(levelIdx) {
+  return buildBlockMeta((LEVELS[levelIdx] || LEVELS[0]).blocks);
+}
+
+/** Resolve this round's votes against the current board. Pure: changes nothing. */
+function computeRound(votes) {
+  return resolveMoves(blockPositions, netVotes(Object.values(votes || {})), levelMeta(currentLevel));
+}
+
+// The board each client shows comes from blocks/{event}, written by the
+// controller once per round (full positions, not deltas). A client that
+// misses a round catches up on the next one, and a new controller always
+// starts from the same board everyone else sees.
+let _lastBoardEvent = -1;
+
+function applyBoardState(event, state) {
+  if (!state || !state.positions) return;
+  if (state.level !== currentLevel) return;   // late write from a previous level
+  if (event <= _lastBoardEvent) return;       // out of order / replay
+  _lastBoardEvent = event;
+
+  Object.entries(state.positions).forEach(([bid, p]) => {
+    const col = Number(p.col), row = Number(p.row);
+    blockPositions[bid] = { col, row };
+    if (col >= COLS) {
+      const el = document.getElementById('rh-' + bid);
+      if (el) el.style.display = 'none';
+    } else {
+      updateBlockPosition(bid, col, row);
+    }
+  });
+  clearVoteDisplay();
+  if (state.won) updateStateTransaction('level', 'toSurvey', { reason: 'cleared' });
 }
 
 function clearVoteDisplay() {
@@ -1251,7 +1043,6 @@ function clearVoteDisplay() {
   });
   myVote = null;
 }
-
 
 
 // ─────────────────────────────────────────
@@ -1320,7 +1111,10 @@ function getValidMoves(positions, meta) {
 
 function bfsDistance(positions, meta) {
   const b0size = meta['b0']?.size ?? 2;
-  if ((positions['b0']?.col ?? 0) + b0size >= COLS) return 0;
+  // Solved only once the target has slid past the edge (same as the game
+  // and bfs_table.json). '>=' here used to stop one step early, so the
+  // initiator/follower AI never voted the winning move.
+  if ((positions['b0']?.col ?? 0) + b0size > COLS) return 0;
   const startKey = encodeBoardState(positions);
   const visited = new Set([startKey]);
   const queue = [{ positions, dist: 0 }];
@@ -1330,7 +1124,7 @@ function bfsDistance(positions, meta) {
       const np = move.newPositions, key = encodeBoardState(np);
       if (visited.has(key)) continue;
       visited.add(key);
-      if ((np['b0']?.col ?? 0) + b0size >= COLS) return dist + 1;
+      if ((np['b0']?.col ?? 0) + b0size > COLS) return dist + 1;
       queue.push({ positions: np, dist: dist + 1 });
     }
   }
@@ -1913,11 +1707,22 @@ async function maybeAdvancePhase() {
       });
 
       if (res) {
-        const moves = computeMoves(currentRawVoteCache);
+        // Only count votes that belong to this round (a client that just
+        // became controller may still hold an older round's cache).
+        const roundVotes = (_rawVoteCacheEvent === currentEvent) ? { ...currentRawVoteCache } : {};
+        const { moves, newPositions, won } = computeRound(roundVotes);
+        // moves/{event} kept in the same format as before, for the analysis pipeline
         for (const [bid, move] of Object.entries(moves)) {
           await updateStateDirect(`moves/${currentEvent}/${bid}`, move, 'computed move');
         }
+        // Increment before publishing the board so a winning round still
+        // advances eventNumber before toSurvey (same numbering as Project 2).
         await updateStateTransaction('level', 'incrementEvent', {});
+        // Authoritative board: every client renders from this, every round,
+        // even when nothing moved.
+        await updateStateDirect(`blocks/${currentEvent}`,
+          { level: currentLevel, positions: newPositions, won },
+          'board state');
         currentRawVoteCache = {};
         await updateStateDirect(`votes/${currentEvent}`, null, 'clear votes');
       }
@@ -1969,9 +1774,11 @@ function receiveStateChange(pathNow, nodeName, newState, typeChange) {
   if (pathNow.startsWith('votes')) {
     const eventNum = parseInt(nodeName);
     const votesForEvent = newState;
-    const currentEvent = currentPhaseSnap?.eventNumber || 0;
+    // Same event source castVote() writes under (level.eventNumber).
+    const currentEvent = currentLevelSnap?.eventNumber ?? currentPhaseSnap?.eventNumber ?? 0;
     if (eventNum === currentEvent) {
       currentRawVoteCache = {};
+      _rawVoteCacheEvent = eventNum;
       Object.entries(votesForEvent || {}).forEach(([pid, v]) => {
         if (v) currentRawVoteCache[pid] = v;
       });
@@ -1992,22 +1799,13 @@ function receiveStateChange(pathNow, nodeName, newState, typeChange) {
   }
 
   if (pathNow === 'moves') {
-    // nodeName is the eventNumber; newState is { bid: {dc,dr}, ... } for that event.
-    // Firebase fires this once per event node (or when the whole subtree updates).
-    const eventNum = parseInt(nodeName);
-    if (newState && typeof newState === 'object') {
-      // Merge into pending buffer for this event
-      if (eventNum !== _pendingMovesEvent) {
-        _pendingMoves = {};
-        _pendingMovesEvent = eventNum;
-        _movesApplied = false;
-      }
-      Object.entries(newState).forEach(([bid, m]) => {
-        if (m) _pendingMoves[bid] = { dc: Number(m.dc), dr: Number(m.dr) };
-      });
-      // Apply only if we're in moving phase and haven't applied yet
-      maybeApplyPendingMoves();
-    }
+    // moves/{event} is a log of what moved (for analysis only). The board
+    // itself is driven by blocks/{event}, below.
+    return;
+  }
+
+  if (pathNow === 'blocks') {
+    applyBoardState(parseInt(nodeName), newState);
     return;
   }
 
@@ -2069,9 +1867,6 @@ function renderLevelFromAuthority(L) {
     renderLevel(L.index);
     clearVoteDisplay();
     updateRoundCounter(L.eventNumber || 0);
-    _pendingMoves = {};
-    _pendingMovesEvent = -1;
-    _movesApplied = false;
     _lastAIScheduledKey = ''; // allow AI to schedule fresh for next voting phase
   } else if (L.state === 'survey') {
     clearTimeout(aiVoteTimeoutId);
