@@ -22,6 +22,10 @@ import {
 } from "/mplib/src/mplib.js";
 
 import { resolveMoves, netVotes } from "./rh_rules.js";
+// Same Firebase build mplib.js loads (keep the version in sync with mplib.js),
+// used only to read the server clock offset. getDatabase() returns the app
+// mplib.js already initialized.
+import { getDatabase, ref as fbRef, onValue } from "https://www.gstatic.com/firebasejs/10.12.3/firebase-database.js";
 import { createStaticBayesianAgent } from "./ai_bayesian_static.js";
 import { createDynamicFZBayesianAgent } from "./ai_bayesian_dynamic_fz.js";
 
@@ -31,7 +35,7 @@ const MAX_ROUNDS_PER_LEVEL = 100;
 const NUM_LEVELS = 4;
 
 // ── AI configuration ──────────────────────────────────────────────────────────
-const AI_MODE        = 'initiator'; // 'initiator' | 'follower' | 'bayesian_static' | 'bayesian_dynamic_fz' | null
+const AI_MODE        = 'bayesian_dynamic_fz'; // 'initiator' | 'follower' | 'bayesian_static' | 'bayesian_dynamic_fz' | null
 const AI_PLAYER_ID   = '_ai_player';
 const AI_PLAYER_NAME = 'Robot Player';
 const AI_COLOR       = 2;           // purple (index 2)
@@ -106,6 +110,11 @@ function getHumanPlayerIds() {
 const PHASE_LEASE_MS  = 6000;
 const PHASE_DRIFT_MS  = 1000;
 const PHASE_TICK_MS   = 500;
+// After the voting timer hits 0, the controller waits this long before
+// resolving the round, so votes clicked in the last moment have time to
+// reach it. Votes that still arrive after resolution are not counted;
+// blocks/{event}.counted records exactly which votes were used.
+const VOTE_GRACE_MS   = 300;
 
 const PLAYER_COLORS = ['p1', 'p2', 'p3'];
 const PLAYER_LABELS = ['Player 1', 'Player 2', 'Player 3'];
@@ -525,6 +534,17 @@ const funList = {
 
 const listenerPaths = ['players', 'blocks', 'phase', 'level', 'votes', 'moves'];
 
+// ── Shared clock ──────────────────────────────────────────────────────────
+// Every client counts down to the same endTime, measured on Firebase's
+// server clock (Date.now() + this client's offset from the server). So the
+// voting window closes at the same real moment for everyone, even if a
+// participant's computer clock is wrong.
+let _serverTimeOffset = 0;
+function serverNow() { return Date.now() + _serverTimeOffset; }
+onValue(fbRef(getDatabase(), '.info/serverTimeOffset'), snap => {
+  _serverTimeOffset = Number(snap.val()) || 0;
+});
+
 initializeMPLIB(sessionConfig, studyId, funList, listenerPaths, verbosity);
 
 // If a player refreshes or closes the tab mid-session, signal disconnect to all other clients.
@@ -816,6 +836,8 @@ function updateBlockPosition(id, col, row) {
 let myVote = null;
 
 function castVote(blockId, dir) {
+  // No votes once the timer has hit 0 or outside the voting phase.
+  if (_votingClosed || currentPhaseSnap?.current !== 'voting') return;
   if (myVote && myVote.blockId === blockId && myVote.dir === dir) {
     myVote = null;
   } else {
@@ -903,7 +925,7 @@ function updateVoteDisplay(votesForEvent) {
 function startLocalTimer(endTimeMs) {
   clearInterval(timerInterval);
   const tick = () => {
-    const secsLeft = Math.max(0, Math.ceil((endTimeMs - Date.now()) / 1000));
+    const secsLeft = Math.max(0, Math.ceil((endTimeMs - serverNow()) / 1000));
     const el = document.getElementById('timerEl');
     if (el) {
       el.textContent = secsLeft;
@@ -912,6 +934,19 @@ function startLocalTimer(endTimeMs) {
   };
   tick();
   timerInterval = setInterval(tick, 250);
+  // Close voting exactly when the timer hits 0 (the controller still waits
+  // VOTE_GRACE_MS before resolving, so votes already sent can arrive).
+  clearTimeout(_closeVotingTimeoutId);
+  _closeVotingTimeoutId = setTimeout(closeVoting, Math.max(0, endTimeMs - serverNow()));
+}
+
+let _votingClosed = true;
+let _closeVotingTimeoutId = null;
+
+function closeVoting() {
+  if (_votingClosed) return;
+  _votingClosed = true;
+  setButtonsEnabled(false);
 }
 
 function stopLocalTimer() {
@@ -942,8 +977,9 @@ function renderPhase(p) {
   _lastPhaseKey = key;
 
   if (p.current === 'voting') {
-    startLocalTimer(p.endTime);
+    _votingClosed = false;
     setButtonsEnabled(true);
+    startLocalTimer(p.endTime);
     startVotingRoundDisplay();
     // Schedule AI vote once per unique voting round, using phase|endTime as key
     // (same guard as groupestimation.js — more robust than eventNumber which may lag)
@@ -959,6 +995,8 @@ function renderPhase(p) {
       }
     }
   } else if (p.current === 'moving') {
+    clearTimeout(_closeVotingTimeoutId);
+    _votingClosed = true;
     stopLocalTimer();
     setButtonsEnabled(false);
   }
@@ -1407,7 +1445,7 @@ function _bayesianBeliefSnapshot() {
  * rather than blindly overwriting possibly-fresher local state.
  */
 function _persistBeliefState(snap) {
-  const updatedAt = Date.now();
+  const updatedAt = serverNow();  // compared across clients
   _localBeliefUpdatedAt = updatedAt;
   updateStateDirect(`aiBeliefState/${currentLevel}`, { beliefs: snap, updatedAt }, 'persist AI belief state');
 }
@@ -1698,6 +1736,7 @@ async function maybeAdvancePhase() {
     const expectVersion = Number(p.version || 0);
 
     if (p.current === 'voting') {
+      if (serverNow() < Number(p.endTime || 0) + VOTE_GRACE_MS) return;
       const currentEvent = currentLevelSnap?.eventNumber || 0;
       const res = await updateStateTransaction('phase', 'advance', {
         expectVersion,
@@ -1721,7 +1760,13 @@ async function maybeAdvancePhase() {
         // Authoritative board: every client renders from this, every round,
         // even when nothing moved.
         await updateStateDirect(`blocks/${currentEvent}`,
-          { level: currentLevel, positions: newPositions, won },
+          { level: currentLevel, positions: newPositions, won,
+            // exactly the votes this round was resolved with (pid -> vote);
+            // any vote in the log for this event that isn't here was late
+            counted: Object.fromEntries(Object.entries(roundVotes)
+              .filter(([, v]) => v && v.blockId)
+              .map(([pid, v]) => [pid, { blockId: v.blockId, dir: v.dir }])),
+            voteEndTime: Number(p.endTime || 0) },
           'board state');
         currentRawVoteCache = {};
         await updateStateDirect(`votes/${currentEvent}`, null, 'clear votes');
@@ -1883,7 +1928,8 @@ function renderLevelFromAuthority(L) {
 //  evaluateUpdate
 // ─────────────────────────────────────────
 function evaluateUpdate(path, state, action, args) {
-  const now = Date.now();
+  // Server time, so endTime / leaseUntil mean the same moment on every client.
+  const now = serverNow();
   const me  = thisPlayerId;
 
   if (path === 'phase') {
