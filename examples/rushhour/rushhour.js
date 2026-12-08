@@ -159,6 +159,17 @@ const VOTE_GRACE_MS   = 300;
 const INTRO_MS        = 10000;
 // Probes: how long the game waits for answers before resuming anyway.
 const PROBE_TIMEOUT_MS = 25000;
+// Probes (the every-~5-rounds questions) are switched OFF for now. Round
+// types are still classified and logged every round. Set true to bring them back.
+const PROBES_ENABLED   = false;
+// Feedback pause: after every round's move, the game holds for a moment so
+// players can rate their teammate's move (optional). MOVING_MS is the whole
+// pause between rounds: ~0.4s move animation + ~2.5s to give feedback.
+// (Project 2 used 2500ms here.)
+const MOVING_MS        = 3000;
+// false: feedback only counts during that pause (cleanly tied to one round).
+// true: ↑ / ↓ also work during voting.
+const FEEDBACK_ANYTIME = false;
 
 const PLAYER_COLORS = ['p1', 'p2', 'p3'];
 const PLAYER_LABELS = ['Player 1', 'Player 2', 'Player 3'];
@@ -276,7 +287,7 @@ const instructionSteps = [
     demo: 'multivote',
   },
   {
-    text: `Every so often the game will pause and ask you two quick questions about your teammate. Just move the sliders and continue.\n\nAlso, at any time during the game, you can tell us how you feel about your teammate's play:\n\n   ↑  (up arrow key)    I like what my teammate is doing\n   ↓  (down arrow key)  I don't like what my teammate is doing\n\nYou can also click the 👍 / 👎 buttons next to the board. Your teammate will not see these.`,
+    text: `After every round, the blocks move and the game pauses for about 2 seconds.\n\nDuring this pause you can tell us what you thought of your teammate's move in that round. Your teammate's vote stays on the board so you can see what they did.\n\n   ↑  or  👍   I liked my teammate's move\n   ↓  or  👎   I didn't like my teammate's move\n\nThis is optional: if you have no opinion, just wait and the next round starts. You can change your answer during the pause. Your teammate will not see your ratings.`,
     demo: 'feedback',
   },
   {
@@ -543,13 +554,13 @@ function renderDemoInstructions(demoKey) {
     wrap.style.cssText = 'display:flex;flex-direction:column;gap:10px;';
     wrap.innerHTML = `
       <div style="display:flex;gap:10px;">
-        <button class="rh-btn" id="demoLike">👍 Like (↑)</button>
-        <button class="rh-btn" id="demoDislike">👎 Dislike (↓)</button>
+        <button class="rh-btn" id="demoLike">👍 Liked it (↑)</button>
+        <button class="rh-btn" id="demoDislike">👎 Didn't (↓)</button>
       </div>
       <div id="demoFeedbackMsg" style="font-family:'Space Mono',monospace;font-size:12px;color:#888;">Try it: press ↑ or ↓, or click a button.</div>`;
     demo.appendChild(wrap);
     const msg = wrap.querySelector('#demoFeedbackMsg');
-    const show = (v) => { msg.textContent = v > 0 ? '👍 Got it: you like your teammate\'s play' : '👎 Got it: you don\'t like your teammate\'s play'; msg.style.color = v > 0 ? '#2a9d8f' : '#e63946'; };
+    const show = (v) => { msg.textContent = v > 0 ? '👍 Got it: you liked your teammate\'s move' : '👎 Got it: you didn\'t like your teammate\'s move'; msg.style.color = v > 0 ? '#2a9d8f' : '#e63946'; };
     wrap.querySelector('#demoLike').onclick = () => show(1);
     wrap.querySelector('#demoDislike').onclick = () => show(-1);
     _demoKeyHandler = (e) => {
@@ -1240,6 +1251,7 @@ function renderPhase(p) {
 
   if (p.current === 'voting') {
     closeProbe();
+    closeFeedbackWindow();
     _votingClosed = false;
     setButtonsEnabled(true);
     startLocalTimer(p.endTime);
@@ -1328,8 +1340,12 @@ function applyBoardState(event, state) {
       updateBlockPosition(bid, col, row);
     }
   });
-  clearVoteDisplay();
+  // Keep this round's vote dots/arrows visible during the pause, so players
+  // can see what their teammate did while rating it. They clear when the
+  // next voting round starts (startVotingRoundDisplay).
+  myVote = null;
   if (state.probeStats) _probeStats = state.probeStats;
+  if (!state.won && !state.probe) openFeedbackWindow(event);
   if (state.probe) {
     _activeProbe = { event, openedAt: Number(state.probeOpenedAt || serverNow()) };
     openProbe(event, state);
@@ -1458,34 +1474,92 @@ function closeProbe() {
 }
 
 // ─────────────────────────────────────────
-//  Like / dislike reactions
+//  Feedback on the teammate's move (👍 / 👎, ↑ / ↓)
 // ─────────────────────────────────────────
-// ↑ / ↓ keys or the 👍 / 👎 buttons, any time during play. Written to
-// reactions/{pid}/{n}, which no client listens to, so the teammate never
-// sees them. Each one also lands in the event log with server time.
+// After each round's move there is a short pause (MOVING_MS). During it the
+// feedback card lights up and players can rate their teammate's move in that
+// round. Optional: no answer is fine. Never shown to the teammate:
+//   reactions/{pid}/{n}      every press, with time and context
+//   feedback/{event}/{pid}   the player's final rating for that round
+// No client listens to either path.
 let _reactionCount = 0;
 let _reactionFlashId = null;
+let _feedbackWindow = null;   // { event, openedAt, value, presses }
+let _feedbackBarId = null;
+
+function setFeedbackCard(active) {
+  const card = document.getElementById('reactionCard');
+  const hint = document.getElementById('reactionFlash');
+  ['likeBtn', 'dislikeBtn'].forEach(id => {
+    const b = document.getElementById(id);
+    if (!b) return;
+    const usable = active || FEEDBACK_ANYTIME;
+    b.disabled = !usable;
+    b.style.opacity = usable ? '1' : '.35';
+    b.style.outline = '';
+  });
+  if (card) card.style.borderColor = active ? 'var(--exit)' : '';
+  if (hint) {
+    hint.style.color = '';
+    hint.textContent = active ? 'Rate your teammate\'s move (optional)' : 'You can rate after each round';
+  }
+  const bar = document.getElementById('reactionBar');
+  if (bar) bar.style.width = active ? '100%' : '0%';
+}
+
+function openFeedbackWindow(event) {
+  _feedbackWindow = { event, openedAt: serverNow(), value: 0, presses: 0 };
+  setFeedbackCard(true);
+  clearInterval(_feedbackBarId);
+  const endT = Number(currentPhaseSnap?.endTime || (serverNow() + MOVING_MS));
+  const total = Math.max(1, endT - serverNow());
+  _feedbackBarId = setInterval(() => {
+    const bar = document.getElementById('reactionBar');
+    if (bar) bar.style.width = Math.max(0, 100 * (endT - serverNow()) / total) + '%';
+  }, 100);
+}
+
+function closeFeedbackWindow() {
+  clearInterval(_feedbackBarId);
+  _feedbackWindow = null;
+  setFeedbackCard(false);
+}
 
 function sendReaction(value, source) {
   if (document.getElementById('gameScreen').style.display === 'none') return;
   if (currentLevelSnap?.state !== 'play') return;
+  const inWindow = !!_feedbackWindow;
+  if (!inWindow && !FEEDBACK_ANYTIME) return;
+  const now = serverNow();
   const n = _reactionCount++;
   updateStateDirect(`reactions/${thisPlayerId}/${n}`, {
     value,                                   // +1 like, -1 dislike
     source,                                  // 'key' | 'button'
-    t: serverNow(),
+    t: now,
     level: currentLevel,
-    event: currentLevelSnap?.eventNumber || 0,
+    // the round being rated: during the pause, the round that just ended
+    event: inWindow ? _feedbackWindow.event : (currentLevelSnap?.eventNumber || 0),
+    inWindow,
     phase: currentPhaseSnap?.current || null,
-    probeOpen: !!(_probeOpen && !_probeOpen.submitted),
     frame: currentFrame(),
   }, value > 0 ? 'like' : 'dislike');
+  if (inWindow) {
+    const fw = _feedbackWindow;
+    fw.presses += 1;
+    fw.value = value;     // last press counts if they change their mind
+    updateStateDirect(`feedback/${fw.event}/${thisPlayerId}`, {
+      value, presses: fw.presses, t: now, rtMs: now - fw.openedAt,
+      level: currentLevel, frame: currentFrame(),
+    }, 'feedback');
+    ['likeBtn', 'dislikeBtn'].forEach(id => {
+      const b = document.getElementById(id);
+      if (b) b.style.outline = (id === 'likeBtn') === (value > 0) ? '2px solid ' + (value > 0 ? '#2a9d8f' : '#e63946') : '';
+    });
+  }
   const fl = document.getElementById('reactionFlash');
   if (fl) {
     fl.textContent = value > 0 ? '👍 noted' : '👎 noted';
     fl.style.color = value > 0 ? '#2a9d8f' : '#e63946';
-    clearTimeout(_reactionFlashId);
-    _reactionFlashId = setTimeout(() => { fl.textContent = 'Only you can see this'; fl.style.color = ''; }, 900);
   }
 }
 
@@ -2172,7 +2246,7 @@ async function maybeAdvancePhase() {
       const res = await updateStateTransaction('phase', 'advance', {
         expectVersion,
         nextPhase: 'moving',
-        durationMs: 2500,
+        durationMs: MOVING_MS,
         eventNumber: currentEvent,
       });
 
@@ -2186,9 +2260,11 @@ async function maybeAdvancePhase() {
         const players = POOL === 'ai' ? [...humans, AI_PLAYER_ID] : humans;
         const cls = classifyRound(roundVotes, players, humans, POOL);
         const endAt = currentLevelSnap?.endAt || MAX_ROUNDS_PER_LEVEL;
-        const dec = decideProbe(_probeStats, cls.stratum, STRATA[POOL], currentEvent, {
-          won, lastRoundOfLevel: (currentEvent + 1) >= endAt,
-        });
+        const dec = PROBES_ENABLED
+          ? decideProbe(_probeStats, cls.stratum, STRATA[POOL], currentEvent, {
+              won, lastRoundOfLevel: (currentEvent + 1) >= endAt,
+            })
+          : { probe: false, p: 0, stats: _probeStats };
         _probeStats = dec.stats;
         const meta = levelMeta(currentLevel);
         const bfsBefore = cachedBfs(blockPositions, meta);
@@ -2392,6 +2468,7 @@ function renderLevelFromAuthority(L) {
     _lastAIScheduledKey = ''; // allow AI to schedule fresh for next voting phase
   } else if (L.state === 'survey') {
     clearTimeout(aiVoteTimeoutId);
+    closeFeedbackWindow();
     showBetweenLevelSurvey(L.index);
   } else if (L.state === 'ended') {
     clearTimeout(aiVoteTimeoutId);
